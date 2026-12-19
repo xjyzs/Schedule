@@ -13,6 +13,7 @@ import java.time.LocalDate
 
 class MainViewModel : ViewModel() {
     var isLoading by mutableStateOf(true)
+    var localDataLoaded by mutableStateOf(false)
     val courses = mutableStateListOf<JsonObject>()
     val exams = mutableStateListOf<JsonObject>()
     var semesterBeginAt by mutableLongStateOf(0)

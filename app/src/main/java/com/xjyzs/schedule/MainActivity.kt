@@ -76,6 +76,8 @@ import com.xjyzs.schedule.utils.ExamUiModel
 import com.xjyzs.schedule.utils.MainViewModel
 import com.xjyzs.schedule.utils.SignificantLevel
 import com.xjyzs.schedule.utils.adjustCourseIntervalForExams
+import com.xjyzs.schedule.utils.applyCoursesToViewModel
+import com.xjyzs.schedule.utils.applyExamsToViewModel
 import com.xjyzs.schedule.utils.buildAcademicRequest
 import com.xjyzs.schedule.utils.clickToExpand
 import com.xjyzs.schedule.utils.computeExamInterval
@@ -83,12 +85,14 @@ import com.xjyzs.schedule.utils.coursesDataStore
 import com.xjyzs.schedule.utils.examsDataStore
 import com.xjyzs.schedule.utils.fetchToken
 import com.xjyzs.schedule.utils.getTokenFromServer
-import com.xjyzs.schedule.utils.parseExamsJson
+import com.xjyzs.schedule.utils.parseCoursesData
+import com.xjyzs.schedule.utils.parseExamsData
 import com.xjyzs.schedule.utils.parseId
-import com.xjyzs.schedule.utils.parseJson
 import com.xjyzs.schedule.utils.parseTimeToMinutes
 import com.xjyzs.schedule.utils.uploadToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -145,8 +149,6 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
     val pref = context.getSharedPreferences("main", Context.MODE_PRIVATE)
     var authorization by remember { mutableStateOf("") }
     var load by remember { mutableStateOf(false) }
-    val pagerState = rememberPagerState(
-        initialPage = viewModel.week - 1, pageCount = { 2147483647 })
     val formatter = DateTimeFormatter.ofPattern("MM-dd").withZone(ZoneId.systemDefault())
     val formatterFull =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
@@ -177,20 +179,37 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
         }
     }
     LaunchedEffect(Unit) {
-        try {
-            val str = context.coursesDataStore.data.first()
-            if (str.isNotEmpty()) {
-                parseJson(str, viewModel, context, pref, isFromNetwork = false)
-                viewModel.isLoading = false
+        if (!viewModel.localDataLoaded) {
+            coroutineScope {
+                val coursesDeferred = async(Dispatchers.IO) {
+                    try {
+                        val str = context.coursesDataStore.data.first()
+                        if (str.isNotEmpty()) {
+                            parseCoursesData(str, context, pref, isFromNetwork = false)
+                        } else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val examsDeferred = async(Dispatchers.IO) {
+                    try {
+                        val examsStr = context.examsDataStore.data.first()
+                        if (examsStr.isNotEmpty()) {
+                            parseExamsData(examsStr, context, isFromNetwork = false)
+                        } else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val parsedCourses = coursesDeferred.await()
+                val parsedExams = examsDeferred.await()
+                parsedCourses?.let { applyCoursesToViewModel(it, viewModel, context) }
+                parsedExams?.let { applyExamsToViewModel(it, viewModel) }
+                if (parsedCourses != null) {
+                    viewModel.isLoading = false
+                }
+                viewModel.localDataLoaded = true
             }
-        } catch (_: Exception) {
-        }
-        try {
-            val examsStr = context.examsDataStore.data.first()
-            if (examsStr.isNotEmpty()) {
-                parseExamsJson(examsStr, viewModel, context, isFromNetwork = false)
-            }
-        } catch (_: Exception) {
         }
         // 服务端同步
         try {
@@ -256,54 +275,43 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                 authorization
             )
             viewModel.viewModelScope.launch(Dispatchers.IO) {
-                val courseJob = launch {
+                val courseDeferred = async {
                     try {
                         client.newCall(courseRequest).execute().use { response ->
-                            parseJson(
+                            parseCoursesData(
                                 response.body.string(),
-                                viewModel,
                                 context,
                                 pref,
                                 isFromNetwork = true
                             )
                         }
                     } catch (_: Exception) {
+                        null
                     }
                 }
-                val examJob = launch {
+                val examDeferred = async {
                     try {
                         client.newCall(examRequest).execute().use { response ->
-                            parseExamsJson(
+                            parseExamsData(
                                 response.body.string(),
-                                viewModel,
                                 context,
                                 isFromNetwork = true
                             )
                         }
                     } catch (_: Exception) {
+                        null
                     }
                 }
-                courseJob.join()
-                examJob.join()
-                viewModel.isLoading = false
+                val parsedCourses = courseDeferred.await()
+                val parsedExams = examDeferred.await()
+                withContext(Dispatchers.Main) {
+                    parsedCourses?.let { applyCoursesToViewModel(it, viewModel, context) }
+                    parsedExams?.let { applyExamsToViewModel(it, viewModel) }
+                    viewModel.isLoading = false
+                }
             }
         } else {
             viewModel.isLoading = false
-        }
-    }
-    LaunchedEffect(viewModel.week) {
-        if (viewModel.week != pagerState.currentPage + 1) {
-            if (viewModel.enablePageSwitchAnimation) {
-                pagerState.animateScrollToPage(viewModel.week - 1)
-            } else {
-                pagerState.scrollToPage(viewModel.week - 1)
-            }
-        }
-    }
-    LaunchedEffect(pagerState.currentPage) {
-        if (viewModel.week != pagerState.currentPage + 1) {
-            viewModel.weekModified = true
-            viewModel.week = pagerState.currentPage + 1
         }
     }
     // 获取屏幕尺寸
@@ -342,7 +350,27 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                 }) { Text("不再提示") }
             })
     }
-    Column(modifier) {
+    if (viewModel.localDataLoaded) {
+        val pagerState = rememberPagerState(
+            initialPage = (viewModel.week - 1).coerceAtLeast(0), pageCount = { 2147483647 }
+        )
+        LaunchedEffect(viewModel.week) {
+            val targetPage = (viewModel.week - 1).coerceAtLeast(0)
+            if (targetPage != pagerState.currentPage) {
+                if (viewModel.enablePageSwitchAnimation) {
+                    pagerState.animateScrollToPage(targetPage)
+                } else {
+                    pagerState.scrollToPage(targetPage)
+                }
+            }
+        }
+        LaunchedEffect(pagerState.currentPage) {
+            if (viewModel.week != pagerState.currentPage + 1) {
+                viewModel.weekModified = true
+                viewModel.week = pagerState.currentPage + 1
+            }
+        }
+        Column(modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.weight(1f))
             TextButton({
@@ -642,6 +670,7 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                 }
             }
         }
+    }
     }
     if (viewModel.isLoading) {
         Row(

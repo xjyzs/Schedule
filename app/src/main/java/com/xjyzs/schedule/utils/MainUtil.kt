@@ -175,13 +175,17 @@ private fun readBytesUntil(ins: InputStream, marker: String): ByteArray {
     return buffer.toByteArray()
 }
 
-suspend fun parseJson(
+data class ParsedCourses(
+    val semesterBeginAt: Long,
+    val courses: List<JsonObject>
+)
+
+suspend fun parseCoursesData(
     str: String,
-    viewModel: MainViewModel,
     context: Context,
     pref: SharedPreferences,
     isFromNetwork: Boolean
-) {
+): ParsedCourses? {
     try {
         val gson = Gson()
         val jsonObject = gson.fromJson(str, JsonObject::class.java)
@@ -195,23 +199,7 @@ suspend fun parseJson(
             val jsonObjectData = jsonObject.get("data").asJsonObject
             val semesterBeginAt = jsonObjectData.get("semesterBeginAt").asLong
             val localCourses = jsonObjectData.get("courses").asJsonArray.map { it.asJsonObject }
-            withContext(Dispatchers.Main) {
-                viewModel.semesterBeginAt = semesterBeginAt
-                if (Instant.ofEpochMilli(viewModel.semesterBeginAt)
-                        .atZone(ZoneId.systemDefault()).dayOfWeek.value != 1
-                ) {
-                    Toast.makeText(context, "semesterBeginAt 获取失败！", Toast.LENGTH_SHORT).show()
-                }
-                if (!viewModel.weekModified) {
-                    val week =
-                        ((System.currentTimeMillis() - viewModel.semesterBeginAt) / 604800000 + 1).toInt()
-                    viewModel.week = week
-                    viewModel.defaultWeek = week
-                }
-
-                viewModel.courses.clear()
-                viewModel.courses.addAll(localCourses)
-            }
+            return ParsedCourses(semesterBeginAt, localCourses)
         } else {
             withContext(Dispatchers.Main) {
                 Toast.makeText(context, jsonObject.get("msg").asString, Toast.LENGTH_SHORT).show()
@@ -222,14 +210,36 @@ suspend fun parseJson(
             Toast.makeText(context, e.toString(), Toast.LENGTH_SHORT).show()
         }
     }
+    return null
 }
 
-suspend fun parseExamsJson(
-    str: String,
+fun applyCoursesToViewModel(
+    data: ParsedCourses,
     viewModel: MainViewModel,
+    context: Context
+) {
+    viewModel.semesterBeginAt = data.semesterBeginAt
+    if (Instant.ofEpochMilli(viewModel.semesterBeginAt)
+            .atZone(ZoneId.systemDefault()).dayOfWeek.value != 1
+    ) {
+        Toast.makeText(context, "semesterBeginAt 获取失败！", Toast.LENGTH_SHORT).show()
+    }
+    if (!viewModel.weekModified) {
+        val week =
+            ((System.currentTimeMillis() - viewModel.semesterBeginAt) / 604800000 + 1).toInt()
+        viewModel.week = week
+        viewModel.defaultWeek = week
+    }
+
+    viewModel.courses.clear()
+    viewModel.courses.addAll(data.courses)
+}
+
+suspend fun parseExamsData(
+    str: String,
     context: Context,
     isFromNetwork: Boolean
-) {
+): List<JsonObject>? {
     try {
         val gson = Gson()
         val jsonObject = gson.fromJson(str, JsonObject::class.java)
@@ -238,12 +248,8 @@ suspend fun parseExamsJson(
                 context.examsDataStore.updateData { str }
             }
             val dataArray = jsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-            val localExams = dataArray?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }
+            return dataArray?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }
                 ?: emptyList()
-            withContext(Dispatchers.Main) {
-                viewModel.exams.clear()
-                viewModel.exams.addAll(localExams)
-            }
         } else {
             withContext(Dispatchers.Main) {
                 Toast.makeText(context, jsonObject.get("msg").asString, Toast.LENGTH_SHORT).show()
@@ -254,6 +260,15 @@ suspend fun parseExamsJson(
             Toast.makeText(context, e.toString(), Toast.LENGTH_SHORT).show()
         }
     }
+    return null
+}
+
+fun applyExamsToViewModel(
+    exams: List<JsonObject>,
+    viewModel: MainViewModel
+) {
+    viewModel.exams.clear()
+    viewModel.exams.addAll(exams)
 }
 
 fun parseTimeToMinutes(time: String): Int? {

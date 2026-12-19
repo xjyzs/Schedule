@@ -2,6 +2,7 @@ name: 构建并发布 Release APK
 
 on:
   workflow_dispatch:
+  push:
 
 jobs:
   build-variant:
@@ -14,6 +15,7 @@ jobs:
           - { flavor: "arm", task: "assembleArmRelease" }
           - { flavor: "arm64Minsdk35", task: "assembleArm64Minsdk35Release" }
           - { flavor: "arm64Minsdk29", task: "assembleArm64Minsdk29Release" }
+          - { flavor: "arm64Minsdk29", task: "assembleArm64Minsdk26Release" }
           - { flavor: "universal", task: "assembleUniversalRelease" }
 
     steps:
@@ -112,10 +114,10 @@ jobs:
             flavor="${dir#apks/apk-}"
             case "$flavor" in
               arm64Minsdk35) flavor="arm64-Android15+" ;;
-              arm64Minsdk29) flavor="arm64" ;;
+              arm64Minsdk29) flavor="arm64-Android10+" ;;
             esac
             while IFS= read -r -d '' apk; do
-              mv -v "$apk" "apks/Operator-${TAG_NAME}-${flavor}.apk"
+              mv -v "$apk" "apks/Schedule-${TAG_NAME}-${flavor}.apk"
             done < <(find "$dir" -type f -name '*.apk' -print0)
           done
 
