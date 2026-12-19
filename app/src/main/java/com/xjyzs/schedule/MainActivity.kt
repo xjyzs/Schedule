@@ -1,7 +1,6 @@
 package com.xjyzs.schedule
 
 import android.content.Context
-import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
@@ -14,9 +13,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
@@ -58,10 +59,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.unit.times
 import androidx.core.content.edit
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -71,19 +72,27 @@ import com.xjyzs.schedule.ui.theme.ScheduleTheme
 import com.xjyzs.schedule.utils.AnimatedExpandDialog
 import com.xjyzs.schedule.utils.CourseDetailRow
 import com.xjyzs.schedule.utils.CourseUiModel
+import com.xjyzs.schedule.utils.ExamUiModel
 import com.xjyzs.schedule.utils.MainViewModel
 import com.xjyzs.schedule.utils.SignificantLevel
+import com.xjyzs.schedule.utils.adjustCourseIntervalForExams
+import com.xjyzs.schedule.utils.buildAcademicRequest
 import com.xjyzs.schedule.utils.clickToExpand
+import com.xjyzs.schedule.utils.computeExamInterval
+import com.xjyzs.schedule.utils.coursesDataStore
+import com.xjyzs.schedule.utils.examsDataStore
 import com.xjyzs.schedule.utils.fetchToken
 import com.xjyzs.schedule.utils.getTokenFromServer
+import com.xjyzs.schedule.utils.parseExamsJson
 import com.xjyzs.schedule.utils.parseId
 import com.xjyzs.schedule.utils.parseJson
+import com.xjyzs.schedule.utils.parseTimeToMinutes
 import com.xjyzs.schedule.utils.uploadToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -111,9 +120,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
     var buttonRect by remember { mutableStateOf(Rect.Zero) }
+    var examButtonRect by remember { mutableStateOf(Rect.Zero) }
     var addButtonRect by remember { mutableStateOf(Rect.Zero) }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var dialogExpanded by remember { mutableStateOf(false) }
+    var examDialogExpanded by remember { mutableStateOf(false) }
     var rootDialogExpanded by remember { mutableStateOf(false) }
 
     var currentCourse by remember { mutableStateOf("") }
@@ -123,6 +134,7 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
     var currentId by remember { mutableStateOf("") }
     var currentTeacherId by remember { mutableStateOf("") }
     var currentSemester by remember { mutableStateOf("") }
+    var currentExam by remember { mutableStateOf<ExamUiModel?>(null) }
 
     var modifyExpanded by remember { mutableStateOf(false) }
     var id by remember { mutableStateOf("") }
@@ -166,10 +178,17 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
     }
     LaunchedEffect(Unit) {
         try {
-            val str = pref.getString("coursesJson", "")!!
+            val str = context.coursesDataStore.data.first()
             if (str.isNotEmpty()) {
                 parseJson(str, viewModel, context, pref, isFromNetwork = false)
                 viewModel.isLoading = false
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val examsStr = context.examsDataStore.data.first()
+            if (examsStr.isNotEmpty()) {
+                parseExamsJson(examsStr, viewModel, context, isFromNetwork = false)
             }
         } catch (_: Exception) {
         }
@@ -228,23 +247,44 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
         if (authorization.length > 10) {
             viewModel.isLoading = true
             val client = OkHttpClient()
-            val request =
-                Request.Builder().url("https://wx.dlmu.edu.cn/weapp/api/v1/academic/courseTake")
-                    .get().addHeader(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL} Build/${Build.ID}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36 XWEB/1160117 MMWEBSDK/20250201 MMWEBID/8832 MicroMessenger/8.0.60.2840(0x28003C40) WeChat/arm64 Weixin GPVersion/1 NetType/WIFI Language/zh_CN ABI/arm64 MiniProgramEnv/android"
-                    ).addHeader("Accept-Encoding", "gzip,compress,br,deflate").addHeader(
-                        "authorization", authorization
-                    ).addHeader("charset", "utf-8").addHeader("x-client-version", "1.4.18")
-                    .addHeader("content-type", "application/json").addHeader(
-                        "Referer", "https://servicewechat.com/wx3bf7324a6ede01d3/86/page-frame.html"
-                    ).build()
+            val courseRequest = buildAcademicRequest(
+                "https://wx.dlmu.edu.cn/weapp/api/v1/academic/courseTake",
+                authorization
+            )
+            val examRequest = buildAcademicRequest(
+                "https://wx.dlmu.edu.cn/weapp/api/v1/academic/exams",
+                authorization
+            )
             viewModel.viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    val resp = client.newCall(request).execute().body.string()
-                    parseJson(resp, viewModel, context, pref, isFromNetwork = true)
-                } catch (_: Exception) {
+                val courseJob = launch {
+                    try {
+                        client.newCall(courseRequest).execute().use { response ->
+                            parseJson(
+                                response.body.string(),
+                                viewModel,
+                                context,
+                                pref,
+                                isFromNetwork = true
+                            )
+                        }
+                    } catch (_: Exception) {
+                    }
                 }
+                val examJob = launch {
+                    try {
+                        client.newCall(examRequest).execute().use { response ->
+                            parseExamsJson(
+                                response.body.string(),
+                                viewModel,
+                                context,
+                                isFromNetwork = true
+                            )
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                courseJob.join()
+                examJob.join()
                 viewModel.isLoading = false
             }
         } else {
@@ -420,33 +460,113 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                 }
 
 
+                val timeSections = remember(timeLst) {
+                    timeLst.mapNotNull { entry ->
+                        val lines = entry.split("\n")
+                        if (lines.size != 2) return@mapNotNull null
+                        val start = parseTimeToMinutes(lines[0]) ?: return@mapNotNull null
+                        val end = parseTimeToMinutes(lines[1]) ?: return@mapNotNull null
+                        start to end
+                    }
+                }
+
+                val examsByDate = remember(viewModel.exams.toList()) {
+                    viewModel.exams.mapNotNull { json ->
+                        try {
+                            val date = json.get("date").asString
+                            val localDate = LocalDate.parse(date)
+                            val startTime = json.get("startTime").asString
+                            val endTime = json.get("endTime").asString
+                            val startMinutes = parseTimeToMinutes(startTime) ?: return@mapNotNull null
+                            val endMinutes = parseTimeToMinutes(endTime) ?: return@mapNotNull null
+                            val name = json.get("name").asString
+                            val classroom = json.get("classroom").asString
+                            val seat = json.get("seat")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            val credits = json.get("credits")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            val type = json.get("type")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            val status = json.get("status")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            ExamUiModel(
+                                date = date,
+                                localDate = localDate,
+                                seat = seat,
+                                credits = credits,
+                                name = name,
+                                startTime = startTime,
+                                endTime = endTime,
+                                startMinutes = startMinutes,
+                                endMinutes = endMinutes,
+                                classroom = classroom,
+                                type = type,
+                                status = status,
+                                displayText = "${name}@${classroom} ${seat}"
+                                    .replace("（", "(")
+                                    .replace("）", ")")
+                                    .toCharArray()
+                                    .joinToString("\u200B"),
+                                cardColor = Color(0xFFFADCE6),
+                                textColor = Color(0xFF8C3B58)
+                            )
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }.groupBy { it.localDate }
+                }
+
                 HorizontalPager(state = pagerState) { pageIndex ->
-                    Box(
+                    val weekCoursesByDay = remember(mergedCourses, pageIndex) {
+                        mergedCourses.filter { i ->
+                            i.range.getOrElse(pageIndex) { '0' } != '0' &&
+                                (i.weekStrategy == 2 ||
+                                    (i.weekStrategy == 1 && (pageIndex + 1) % 2 == 1) ||
+                                    (i.weekStrategy == 0 && (pageIndex + 1) % 2 == 0))
+                        }.groupBy { it.weeks }
+                    }
+                    Row(
                         Modifier
                             .fillMaxWidth()
                             .height(h.dp * timeLst.size)
                     ) {
-                        mergedCourses.forEach { i ->
-                            if (i.range.getOrElse(
-                                    pageIndex,
-                                    { '0' }) != '0' && (i.weekStrategy == 2 || i.weekStrategy == 1 && (pageIndex + 1) % 2 == 1 || i.weekStrategy == 0 && (pageIndex + 1) % 2 == 0)
-                            ) {
-                                Row {
-                                    if (i.weeks != 1) Spacer(Modifier.weight(i.weeks.toFloat() - 1))
+                        for (dayIndex in 0..6) {
+                            val dayDate = if (viewModel.semesterBeginAt > 0L) {
+                                Instant.ofEpochMilli(
+                                    pageIndex.toLong() * 604800000L +
+                                        viewModel.semesterBeginAt +
+                                        dayIndex * 86400000L
+                                ).atZone(ZoneId.systemDefault()).toLocalDate()
+                            } else null
+                            val dayExams = dayDate?.let { examsByDate[it] }.orEmpty()
+                            val placedExams = dayExams.map { exam ->
+                                exam to computeExamInterval(
+                                    exam.startMinutes,
+                                    exam.endMinutes,
+                                    timeSections,
+                                    h.toFloat()
+                                )
+                            }
+                            val examIntervals = placedExams.map { it.second }
+                            val dayCourses = weekCoursesByDay[dayIndex + 1].orEmpty()
 
-                                    Column(
-                                        Modifier
-                                            .weight(1f)
-                                            .padding(1.dp)
-                                    ) {
-                                        if (i.startSection != 1) Spacer(Modifier.height(h * (i.startSection - 1).dp))
-                                        Spacer(Modifier.height(0.5.dp))
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .padding(horizontal = 1.dp)
+                            ) {
+                                dayCourses.forEach { i ->
+                                    val adjusted = adjustCourseIntervalForExams(
+                                        (i.startSection - 1) * h.toFloat(),
+                                        i.endSection * h.toFloat(),
+                                        examIntervals
+                                    )
+                                    if (adjusted != null) {
+                                        val [top, bottom] = adjusted
                                         Box(
                                             Modifier
+                                                .offset(y = (top + 0.5f).dp)
+                                                .height((bottom - top - 1f).coerceAtLeast(0f).dp)
+                                                .fillMaxWidth()
                                                 .clip(RoundedCornerShape(4.dp))
-                                                .background(
-                                                    color = i.cardColor
-                                                )
+                                                .background(color = i.cardColor)
                                                 .clickToExpand { rect ->
                                                     currentTeacher = i.teacher
                                                     currentCourse = i.name
@@ -458,10 +578,7 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                                                     buttonRect = rect
                                                     dialogExpanded = true
                                                 }
-                                                .height(
-                                                    (h - 1) * (i.endSection - i.startSection + 1).dp
-                                                )
-                                                .fillMaxWidth()) {
+                                        ) {
                                             Column(
                                                 verticalArrangement = Arrangement.Center,
                                                 modifier = Modifier.fillMaxSize()
@@ -470,7 +587,9 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                                                     i.displayText,
                                                     fontSize = 14.sp,
                                                     color = i.textColor,
-                                                    lineHeight = 20.sp
+                                                    lineHeight = 20.sp,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                                 Spacer(Modifier.height(4.dp))
                                                 Row(
@@ -485,10 +604,36 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
                                                 }
                                             }
                                         }
-                                        Spacer(Modifier.height(0.5.dp))
                                     }
-                                    if (i.weeks != 7) {
-                                        Spacer(Modifier.weight((7 - i.weeks).toFloat()))
+                                }
+
+                                placedExams.forEach { [exam, interval] ->
+                                    val [top, bottom] = interval
+                                    Box(
+                                        Modifier
+                                            .offset(y = (top + 0.5f).dp)
+                                            .height((bottom - top - 1f).coerceAtLeast(0f).dp)
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(color = exam.cardColor)
+                                            .clickToExpand { rect ->
+                                                currentExam = exam
+                                                examButtonRect = rect
+                                                examDialogExpanded = true
+                                            }
+                                    ) {
+                                        Column(
+                                            verticalArrangement = Arrangement.Center,
+                                            modifier = Modifier.fillMaxSize()
+                                        ) {
+                                            Text(
+                                                exam.displayText,
+                                                fontSize = 14.sp,
+                                                color = exam.textColor,
+                                                lineHeight = 20.sp,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -519,6 +664,28 @@ fun MainUI(modifier: Modifier = Modifier, viewModel: MainViewModel) {
             }
         }
     }, onDismissRequest = { dialogExpanded = false })
+
+    AnimatedExpandDialog(
+        examDialogExpanded,
+        examButtonRect,
+        rootSize,
+        titleText = currentExam?.name ?: "",
+        text = {
+            currentExam?.let { exam ->
+                SelectionContainer {
+                    Column {
+                        CourseDetailRow("教室", exam.classroom, true)
+                        CourseDetailRow("座位号", exam.seat, true)
+                        CourseDetailRow("学分", exam.credits, true)
+                        CourseDetailRow("时间", "${exam.startTime} - ${exam.endTime}", true)
+                        CourseDetailRow("日期", exam.date, false)
+                        CourseDetailRow("类型", exam.type, false)
+                        CourseDetailRow("状态", exam.status, false)
+                    }
+                }
+            }
+        },
+        onDismissRequest = { examDialogExpanded = false })
 
     AnimatedExpandDialog(
         modifyExpanded,

@@ -2,6 +2,7 @@ package com.xjyzs.schedule.utils
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -48,6 +49,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.Serializer
+import androidx.datastore.dataStore
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +63,51 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneId
+
+object StringJsonSerializer : Serializer<String> {
+    override val defaultValue: String = ""
+
+    override suspend fun readFrom(input: InputStream): String {
+        return input.readBytes().toString(Charsets.UTF_8)
+    }
+
+    override suspend fun writeTo(t: String, output: OutputStream) {
+        output.write(t.toByteArray(Charsets.UTF_8))
+        output.flush()
+    }
+}
+
+val Context.coursesDataStore: DataStore<String> by dataStore(
+    fileName = "courses.json",
+    serializer = StringJsonSerializer
+)
+
+val Context.examsDataStore: DataStore<String> by dataStore(
+    fileName = "exams.json",
+    serializer = StringJsonSerializer
+)
+
+fun buildAcademicRequest(url: String, authorization: String): Request {
+    return Request.Builder()
+        .url(url)
+        .get()
+        .addHeader(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; ${Build.MODEL} Build/${Build.ID}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36 XWEB/1160117 MMWEBSDK/20250201 MMWEBID/8832 MicroMessenger/8.0.60.2840(0x28003C40) WeChat/arm64 Weixin GPVersion/1 NetType/WIFI Language/zh_CN ABI/arm64 MiniProgramEnv/android"
+        )
+        .addHeader("Accept-Encoding", "gzip,compress,br,deflate")
+        .addHeader("authorization", authorization)
+        .addHeader("charset", "utf-8")
+        .addHeader("x-client-version", "1.4.18")
+        .addHeader("content-type", "application/json")
+        .addHeader(
+            "Referer", "https://servicewechat.com/wx3bf7324a6ede01d3/86/page-frame.html"
+        )
+        .build()
+}
 
 fun fetchToken(viewModel: MainViewModel): String {
     viewModel.isLoading = true
@@ -140,29 +187,31 @@ suspend fun parseJson(
         val jsonObject = gson.fromJson(str, JsonObject::class.java)
         if (jsonObject.get("code").asInt == 200) {
             if (isFromNetwork) {
+                context.coursesDataStore.updateData { str }
                 pref.edit {
-                    putString("coursesJson", str)
                     putLong("lastRefresh", System.currentTimeMillis())
                 }
             }
             val jsonObjectData = jsonObject.get("data").asJsonObject
-            viewModel.semesterBeginAt = jsonObjectData.get("semesterBeginAt").asLong
-            if (Instant.ofEpochMilli(viewModel.semesterBeginAt)
-                    .atZone(ZoneId.systemDefault()).dayOfWeek.value != 1
-            ) {
-                withContext(Dispatchers.Main) {
+            val semesterBeginAt = jsonObjectData.get("semesterBeginAt").asLong
+            val localCourses = jsonObjectData.get("courses").asJsonArray.map { it.asJsonObject }
+            withContext(Dispatchers.Main) {
+                viewModel.semesterBeginAt = semesterBeginAt
+                if (Instant.ofEpochMilli(viewModel.semesterBeginAt)
+                        .atZone(ZoneId.systemDefault()).dayOfWeek.value != 1
+                ) {
                     Toast.makeText(context, "semesterBeginAt 获取失败！", Toast.LENGTH_SHORT).show()
                 }
-            }
-            if (!viewModel.weekModified) {
-                val week =
-                    ((System.currentTimeMillis() - viewModel.semesterBeginAt) / 604800000 + 1).toInt()
-                viewModel.week = week
-                viewModel.defaultWeek = week
-            }
+                if (!viewModel.weekModified) {
+                    val week =
+                        ((System.currentTimeMillis() - viewModel.semesterBeginAt) / 604800000 + 1).toInt()
+                    viewModel.week = week
+                    viewModel.defaultWeek = week
+                }
 
-            val localCourses = jsonObjectData.get("courses").asJsonArray
-            for (i in localCourses) viewModel.courses.add(i.asJsonObject)
+                viewModel.courses.clear()
+                viewModel.courses.addAll(localCourses)
+            }
         } else {
             withContext(Dispatchers.Main) {
                 Toast.makeText(context, jsonObject.get("msg").asString, Toast.LENGTH_SHORT).show()
@@ -173,6 +222,108 @@ suspend fun parseJson(
             Toast.makeText(context, e.toString(), Toast.LENGTH_SHORT).show()
         }
     }
+}
+
+suspend fun parseExamsJson(
+    str: String,
+    viewModel: MainViewModel,
+    context: Context,
+    isFromNetwork: Boolean
+) {
+    try {
+        val gson = Gson()
+        val jsonObject = gson.fromJson(str, JsonObject::class.java)
+        if (jsonObject.get("code").asInt == 200) {
+            if (isFromNetwork) {
+                context.examsDataStore.updateData { str }
+            }
+            val dataArray = jsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+            val localExams = dataArray?.mapNotNull { it.takeIf { e -> e.isJsonObject }?.asJsonObject }
+                ?: emptyList()
+            withContext(Dispatchers.Main) {
+                viewModel.exams.clear()
+                viewModel.exams.addAll(localExams)
+            }
+        } else {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, jsonObject.get("msg").asString, Toast.LENGTH_SHORT).show()
+            }
+        }
+    } catch (e: Exception) {
+        withContext(Dispatchers.Main) {
+            Toast.makeText(context, e.toString(), Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+fun parseTimeToMinutes(time: String): Int? {
+    val parts = time.trim().split(":")
+    if (parts.size != 2) return null
+    val hour = parts[0].toIntOrNull() ?: return null
+    val minute = parts[1].toIntOrNull() ?: return null
+    return hour * 60 + minute
+}
+
+fun computeExamInterval(
+    startMin: Int,
+    endMin: Int,
+    sections: List<Pair<Int, Int>>,
+    h: Float
+): Pair<Float, Float> {
+    val totalHeight = sections.size * h
+    val duration = (endMin - startMin).coerceAtLeast(1)
+    val height = maxOf(2f * h * duration / 95f, h * 2f / 3f).coerceAtMost(totalHeight)
+
+    var top: Float? = null
+    for (i in sections.indices) {
+        val (secStart, secEnd) = sections[i]
+        if (startMin == secStart) {
+            top = i * h
+            break
+        }
+        if (startMin in (secStart + 1) until secEnd) {
+            val frac = (startMin - secStart).toFloat() / (secEnd - secStart)
+            top = (i + frac) * h
+            break
+        }
+        if (i < sections.lastIndex && startMin in secEnd until sections[i + 1].first) {
+            val boundaryY = (i + 1) * h
+            top = boundaryY - height / 2f
+            break
+        }
+    }
+
+    val resolvedTop = when {
+        top != null -> top
+        sections.isEmpty() || startMin < sections.first().first -> 0f
+        else -> totalHeight - height
+    }.coerceIn(0f, (totalHeight - height).coerceAtLeast(0f))
+
+    return resolvedTop to (resolvedTop + height)
+}
+
+fun adjustCourseIntervalForExams(
+    courseStart: Float,
+    courseEnd: Float,
+    examIntervals: List<Pair<Float, Float>>
+): Pair<Float, Float>? {
+    var top = courseStart
+    var bottom = courseEnd
+    for ((examTop, examBottom) in examIntervals.sortedBy { it.first }) {
+        if (top < examBottom && bottom > examTop) {
+            when {
+                examTop <= top && examBottom >= bottom -> return null
+                examTop <= top -> top = examBottom
+                examBottom >= bottom -> bottom = examTop
+                else -> {
+                    val upperHeight = examTop - top
+                    val lowerHeight = bottom - examBottom
+                    if (upperHeight >= lowerHeight) bottom = examTop else top = examBottom
+                }
+            }
+        }
+    }
+    return if (bottom - top > 1f) top to bottom else null
 }
 
 enum class SignificantLevel(val level: Int) {
